@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { View, Text, ScrollView, TouchableOpacity, Alert, Modal, TextInput } from 'react-native';
+import { View, Text, ScrollView, TouchableOpacity, Alert, Modal, TextInput, Platform } from 'react-native';
+import DateTimePicker, { DateTimePickerEvent } from '@react-native-community/datetimepicker';
 import { useNavigation } from '@react-navigation/native';
 import { useTheme } from '../../theme/ThemeContext';
 import { useData } from '../../store/DataContext';
@@ -8,9 +9,10 @@ import { Screen } from '../../components/Screen';
 import { ScreenHeader } from '../../components/ScreenHeader';
 import { Ionicons } from '@expo/vector-icons';
 import { MeetingType } from '../../store/types';
-import { parseTimeToMinutes, combineDateAndTime } from '../../utils/time';
+import { parseTimeToMinutes, combineDateAndTime, dateToTimeString, timeStringToDate, isoToLocalDate } from '../../utils/time';
+import { minutesToTimeString } from '../../utils/time';
 import { scheduleMeetingReminder } from '../../utils/notifications';
-import { todayISO, shiftISODate } from '../../utils/date';
+import { todayISO, shiftISODate, toLocalISODate } from '../../utils/date';
 
 function isoAt(offset: number) {
   return shiftISODate(todayISO(), offset);
@@ -19,6 +21,11 @@ function isoAt(offset: number) {
 function formatDateShort(iso: string) {
   const d = new Date(iso + 'T00:00:00');
   return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+}
+
+function formatDateLong(iso: string) {
+  const d = new Date(iso + 'T00:00:00');
+  return d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
 }
 
 const DOW = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
@@ -33,6 +40,9 @@ const MEETING_TYPES: MeetingType[] = [
   'Handover',
   'KT',
 ];
+
+// Hardcoded for v1, per spec.
+const AUTO_END_OFFSET_MINUTES = 30;
 
 export function MeetingsScreen() {
   const { colors } = useTheme();
@@ -49,6 +59,20 @@ export function MeetingsScreen() {
   const [meetingType, setMeetingType] = useState<MeetingType>('General meeting');
   const [updateTimeline, setUpdateTimeline] = useState(false);
 
+  // Tracks whether the user has manually edited the end time, so a later start-time
+  // change never silently overwrites it.
+  const [isEndManuallySet, setIsEndManuallySet] = useState(false);
+  // The last value we auto-filled into endTime. If endTime still equals this, it's safe
+  // to auto-update it again when start time changes.
+  const [lastAutoEnd, setLastAutoEnd] = useState<string | null>('9:30 AM');
+
+  const [dateError, setDateError] = useState<string | null>(null);
+  const [endError, setEndError] = useState<string | null>(null);
+
+  const [showDatePicker, setShowDatePicker] = useState(false);
+  const [showStartPicker, setShowStartPicker] = useState(false);
+  const [showEndPicker, setShowEndPicker] = useState(false);
+
   const confirmDeleteMeeting = (id: string, title: string) => {
     Alert.alert('Delete meeting?', `"${title}" will be removed.`, [
       { text: 'Cancel', style: 'cancel' },
@@ -64,6 +88,13 @@ export function MeetingsScreen() {
     setProjectId(undefined);
     setMeetingType('General meeting');
     setUpdateTimeline(false);
+    setIsEndManuallySet(false);
+    setLastAutoEnd('9:30 AM');
+    setDateError(null);
+    setEndError(null);
+    setShowDatePicker(false);
+    setShowStartPicker(false);
+    setShowEndPicker(false);
   };
 
   const openAdd = () => {
@@ -71,25 +102,73 @@ export function MeetingsScreen() {
     setAddOpen(true);
   };
 
+  const handleDateChange = (event: DateTimePickerEvent, date?: Date) => {
+    setShowDatePicker(false);
+    if (event.type === 'dismissed' || !date) return;
+    setMeetingDate(toLocalISODate(date));
+    setDateError(null);
+  };
+
+  const applyStartTime = (newStart: string) => {
+    setStartTime(newStart);
+    // Auto-fill end time to start + 30min, but only if the user hasn't manually
+    // edited end, and end is still empty or still holds the value we last auto-set.
+    if (!isEndManuallySet && (endTime.trim() === '' || endTime === lastAutoEnd)) {
+      const startMin = parseTimeToMinutes(newStart);
+      if (startMin !== null) {
+        const newEnd = minutesToTimeString(startMin + AUTO_END_OFFSET_MINUTES);
+        setEndTime(newEnd);
+        setLastAutoEnd(newEnd);
+      }
+    }
+    setEndError(null);
+  };
+
+  const applyEndTime = (newEnd: string) => {
+    setEndTime(newEnd);
+    setIsEndManuallySet(true);
+    setEndError(null);
+  };
+
+  const handleStartTimeChange = (event: DateTimePickerEvent, date?: Date) => {
+    setShowStartPicker(false);
+    if (event.type === 'dismissed' || !date) return;
+    applyStartTime(dateToTimeString(date));
+  };
+
+  const handleEndTimeChange = (event: DateTimePickerEvent, date?: Date) => {
+    setShowEndPicker(false);
+    if (event.type === 'dismissed' || !date) return;
+    applyEndTime(dateToTimeString(date));
+  };
+
+  const startMinutesForSave = parseTimeToMinutes(startTime);
+  const endMinutesForSave = parseTimeToMinutes(endTime);
+  const isDateValid = /^\d{4}-\d{2}-\d{2}$/.test(meetingDate);
+  const saveDisabled = !title.trim() || !isDateValid || startMinutesForSave === null || endMinutesForSave === null;
+
   const saveMeeting = async () => {
     if (!title.trim()) {
       Alert.alert('Add a title', 'What is this meeting about?');
       return;
     }
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(meetingDate)) {
-      Alert.alert('Check the date', 'Use the format YYYY-MM-DD, e.g. 2026-12-14.');
+    if (!isDateValid) {
+      setDateError('Pick a valid date.');
       return;
     }
     const startMin = parseTimeToMinutes(startTime);
     const endMin = parseTimeToMinutes(endTime);
     if (startMin === null || endMin === null) {
-      Alert.alert('Check the times', 'Use the format h:mm AM/PM, e.g. 9:30 AM.');
+      setEndError('Pick valid start and end times.');
       return;
     }
     if (endMin <= startMin) {
-      Alert.alert('End time is before the start', `You set it to start at ${startTime} but end at ${endTime}. Fix the end time.`);
+      setEndError('End time must be after start time');
+      setShowEndPicker(true);
       return;
     }
+    setDateError(null);
+    setEndError(null);
 
     const id = addMeeting({
       title: title.trim(),
@@ -269,44 +348,99 @@ export function MeetingsScreen() {
 
             <Text style={{ fontSize: 12, color: colors.subOnBg, fontWeight: '600', marginBottom: 8 }}>Date</Text>
             <View style={{ flexDirection: 'row', gap: 8, marginBottom: 10 }}>
-              <TouchableOpacity onPress={() => setMeetingDate(isoAt(0))}>
+              <TouchableOpacity onPress={() => { setMeetingDate(isoAt(0)); setDateError(null); }}>
                 <View style={{ paddingVertical: 8, paddingHorizontal: 14, borderRadius: 999, backgroundColor: meetingDate === isoAt(0) ? colors.accent : colors.surface }}>
                   <Text style={{ fontSize: 13, fontWeight: '600', color: meetingDate === isoAt(0) ? colors.accentOn : colors.sub }}>Today</Text>
                 </View>
               </TouchableOpacity>
-              <TouchableOpacity onPress={() => setMeetingDate(isoAt(1))}>
+              <TouchableOpacity onPress={() => { setMeetingDate(isoAt(1)); setDateError(null); }}>
                 <View style={{ paddingVertical: 8, paddingHorizontal: 14, borderRadius: 999, backgroundColor: meetingDate === isoAt(1) ? colors.accent : colors.surface }}>
                   <Text style={{ fontSize: 13, fontWeight: '600', color: meetingDate === isoAt(1) ? colors.accentOn : colors.sub }}>Tomorrow</Text>
                 </View>
               </TouchableOpacity>
-              <TouchableOpacity onPress={() => setMeetingDate(isoAt(7))}>
+              <TouchableOpacity onPress={() => { setMeetingDate(isoAt(7)); setDateError(null); }}>
                 <View style={{ paddingVertical: 8, paddingHorizontal: 14, borderRadius: 999, backgroundColor: meetingDate === isoAt(7) ? colors.accent : colors.surface }}>
                   <Text style={{ fontSize: 13, fontWeight: '600', color: meetingDate === isoAt(7) ? colors.accentOn : colors.sub }}>+1 week</Text>
                 </View>
               </TouchableOpacity>
             </View>
-            <Card style={{ marginBottom: 14 }}>
-              <TextInput
-                value={meetingDate}
-                onChangeText={setMeetingDate}
-                placeholder="YYYY-MM-DD"
-                placeholderTextColor={colors.sub}
-                style={{ fontSize: 14, color: colors.text }}
+
+            <TouchableOpacity
+              onPress={() => setShowDatePicker(true)}
+              accessibilityRole="button"
+              accessibilityLabel="Pick meeting date"
+              style={{ marginBottom: dateError ? 6 : 14 }}
+            >
+              <Card style={{ minHeight: 44, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                <Text style={{ fontSize: 14, color: isDateValid ? colors.text : colors.sub }}>
+                  {isDateValid ? formatDateLong(meetingDate) : 'Select a date'}
+                </Text>
+                <Ionicons name="calendar-outline" size={18} color={colors.sub} />
+              </Card>
+            </TouchableOpacity>
+            {dateError && (
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 14 }}>
+                <Ionicons name="alert-circle" size={14} color={colors.danger} />
+                <Text style={{ fontSize: 12, color: colors.danger }}>{dateError}</Text>
+              </View>
+            )}
+            {showDatePicker && (
+              <DateTimePicker
+                value={isDateValid ? isoToLocalDate(meetingDate) : new Date()}
+                mode="date"
+                display={Platform.OS === 'ios' ? 'inline' : 'calendar'}
+                onChange={handleDateChange}
               />
-            </Card>
+            )}
 
             <View style={{ flexDirection: 'row', gap: 10, marginBottom: 14 }}>
               <View style={{ flex: 1 }}>
                 <Text style={{ fontSize: 12, color: colors.subOnBg, fontWeight: '600', marginBottom: 6 }}>Start</Text>
-                <Card>
-                  <TextInput value={startTime} onChangeText={setStartTime} placeholder="9:00 AM" placeholderTextColor={colors.sub} style={{ fontSize: 14, color: colors.text }} />
-                </Card>
+                <TouchableOpacity
+                  onPress={() => setShowStartPicker(true)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Pick start time"
+                >
+                  <Card style={{ minHeight: 44, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <Text style={{ fontSize: 14, color: colors.text }}>{startTime}</Text>
+                    <Ionicons name="time-outline" size={16} color={colors.sub} />
+                  </Card>
+                </TouchableOpacity>
+                {showStartPicker && (
+                  <DateTimePicker
+                    value={timeStringToDate(startTime) ?? new Date()}
+                    mode="time"
+                    display={Platform.OS === 'ios' ? 'spinner' : 'clock'}
+                    onChange={handleStartTimeChange}
+                  />
+                )}
               </View>
               <View style={{ flex: 1 }}>
                 <Text style={{ fontSize: 12, color: colors.subOnBg, fontWeight: '600', marginBottom: 6 }}>End</Text>
-                <Card>
-                  <TextInput value={endTime} onChangeText={setEndTime} placeholder="9:30 AM" placeholderTextColor={colors.sub} style={{ fontSize: 14, color: colors.text }} />
-                </Card>
+                <TouchableOpacity
+                  onPress={() => setShowEndPicker(true)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Pick end time"
+                >
+                  <Card style={{ minHeight: 44, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <Text style={{ fontSize: 14, color: colors.text }}>{endTime}</Text>
+                    <Ionicons name="time-outline" size={16} color={colors.sub} />
+                  </Card>
+                </TouchableOpacity>
+                {endError && (
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 6 }}>
+                    <Ionicons name="alert-circle" size={14} color={colors.danger} />
+                    <Text style={{ fontSize: 12, color: colors.danger }}>{endError}</Text>
+                  </View>
+                )}
+                {showEndPicker && (
+                  <DateTimePicker
+                    value={timeStringToDate(endTime) ?? new Date()}
+                    mode="time"
+                    display={Platform.OS === 'ios' ? 'spinner' : 'clock'}
+                    onChange={handleEndTimeChange}
+                  />
+                )}
               </View>
             </View>
 
@@ -355,7 +489,17 @@ export function MeetingsScreen() {
               </TouchableOpacity>
             )}
 
-            <TouchableOpacity onPress={saveMeeting} style={{ backgroundColor: colors.accent, borderRadius: 16, paddingVertical: 14, alignItems: 'center' }}>
+            <TouchableOpacity
+              onPress={saveMeeting}
+              disabled={saveDisabled}
+              style={{
+                backgroundColor: colors.accent,
+                borderRadius: 16,
+                paddingVertical: 14,
+                alignItems: 'center',
+                opacity: saveDisabled ? 0.5 : 1,
+              }}
+            >
               <Text style={{ color: colors.accentOn, fontWeight: '700', fontSize: 14 }}>Save meeting</Text>
             </TouchableOpacity>
             <Text style={{ fontSize: 11, color: colors.sub, marginTop: 10, textAlign: 'center' }}>
